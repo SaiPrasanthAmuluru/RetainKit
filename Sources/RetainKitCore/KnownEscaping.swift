@@ -44,6 +44,17 @@ enum KnownEscaping {
         "onAppear", "onDisappear", "onChange", "onReceive", "onTapGesture",
     ]
 
+    /// Escaping APIs that run the closure once, soon, and then release it.
+    ///
+    /// A closure passed to one of these keeps `self` alive only until it has
+    /// run, which delays deallocation but does not leak, so the closure rules
+    /// report it as a hint. `Task` is left out: its body can loop or await
+    /// for as long as it likes.
+    static let oneShot: Set<String> = [
+        "async", "asyncAfter", "notify",
+        "animate", "transition", "present", "dismiss",
+    ]
+
     /// APIs that run the closure synchronously and drop it.
     static let nonEscaping: Set<String> = [
         // Sequence / Collection
