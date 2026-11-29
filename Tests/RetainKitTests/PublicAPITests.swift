@@ -13,7 +13,7 @@ final class PublicAPITests: XCTestCase {
     func testEngineIsUsableThroughPublicAPIOnly() {
         let source = """
         class Foo {
-            func bar() { DispatchQueue.main.async { self.update() } }
+            func bar() { Task { self.update() } }
             func update() {}
         }
         """

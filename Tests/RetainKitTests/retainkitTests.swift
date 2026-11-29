@@ -592,8 +592,8 @@ final class RetainKitTests: XCTestCase {
         let source = """
         class Foo {
             func bar() {
-                DispatchQueue.main.async { [self] in self.update() }
-                Task { self.update() }
+                Task { [self] in self.update() }
+                queue.addOperation { self.update() }
             }
             func update() {}
         }
@@ -602,6 +602,42 @@ final class RetainKitTests: XCTestCase {
         XCTAssertEqual(issues.map(\.kind), [.escapingClosure, .implicitSelf])
         XCTAssertEqual(issues.map(\.severity), [.error, .warning])
         XCTAssertEqual(issues.first?.detectionTrail[2].label, "Escaping API")
+    }
+
+    func testClosureVisitor_oneShotEscapingIsHint() {
+        let source = """
+        class Foo {
+            func bar() {
+                DispatchQueue.main.async { [self] in self.update() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.update() }
+                group.notify(queue: .main) { self.update() }
+                UIView.animate(withDuration: 0.3) { self.view.alpha = 0 }
+                present(alert, animated: true) { self.update() }
+                dismiss(animated: true) { self.update() }
+            }
+            func update() {}
+        }
+        """
+        let issues = closureIssues(source)
+        XCTAssertEqual(issues.map(\.line), [3, 4, 5, 6, 7, 8])
+        XCTAssertEqual(issues.map(\.kind), [.escapingClosure] + Array(repeating: .implicitSelf, count: 5))
+        XCTAssertTrue(issues.allSatisfy { $0.severity == .hint })
+        XCTAssertEqual(issues.first?.detectionTrail[2].label, "One-shot API")
+    }
+
+    func testClosureVisitor_oneShotNestedInStoredClosureIsStillStored() {
+        let source = """
+        class Foo {
+            var onLoad: (() -> Void)?
+            func bar() {
+                onLoad = { DispatchQueue.main.async { self.update() } }
+            }
+            func update() {}
+        }
+        """
+        let issues = closureIssues(source)
+        XCTAssertEqual(issues.map(\.kind), [.storedClosure, .implicitSelf])
+        XCTAssertEqual(issues.map(\.severity), [.error, .hint])
     }
 
     func testClosureVisitor_nestedEscapingInsideNonEscapingIsFlaggedOnce() {
@@ -625,6 +661,7 @@ final class RetainKitTests: XCTestCase {
         XCTAssertEqual(KnownEscaping.behavior(ofCallee: "map"), .nonEscaping)
         XCTAssertEqual(KnownEscaping.behavior(ofCallee: "fetch"), .unknown)
         XCTAssertTrue(KnownEscaping.escaping.isDisjoint(with: KnownEscaping.nonEscaping))
+        XCTAssertTrue(KnownEscaping.oneShot.isSubset(of: KnownEscaping.escaping))
     }
 
     // MARK: - Timer and observer rules

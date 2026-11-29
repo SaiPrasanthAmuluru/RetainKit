@@ -17,7 +17,7 @@ scanned 1 files in 0.0s
 
    ▲ LC-W002 · :9
      Closure uses self without a capture list
-     DispatchQueue.main.async {
+     Task {
      💡 Add a [weak self] capture list
 ```
 
@@ -112,6 +112,7 @@ Patterns from the file and from `--exclude` are combined. `--config <file>` read
 Some findings are downgraded to **hint** because syntax alone cannot settle them:
 
 - a closure passed to a function RetainKit does not know (see [Escaping](#escaping))
+- a closure passed to a one-shot API such as `DispatchQueue.main.async` or `UIView.animate`, which runs it once and releases it
 - a closure assigned to a local variable
 - `delegate = self` when the delegate property is declared in another file
 - a class that refers to its own type, such as `var next: Node?`
@@ -121,7 +122,8 @@ Some findings are downgraded to **hint** because syntax alone cannot settle them
 A closure can only retain `self` if it outlives the call it is passed to. RetainKit cannot see a parameter's `@escaping` attribute, so it decides by the name of the function being called:
 
 - **Known non-escaping** (`map`, `filter`, `forEach`, `sync`, …): not reported.
-- **Known escaping** (`async`, `Task`, `sink`, `dataTask`, …): reported at the rule's severity.
+- **Known escaping** (`Task`, `sink`, `dataTask`, `addObserver`, …): reported at the rule's severity.
+- **One-shot** (`async`, `asyncAfter`, `notify`, `animate`, `transition`, `present`, `dismiss`): reported as a hint. These keep the closure only until it runs, so `self` lives a little longer but does not leak. `Task` is not one-shot, because its body can run for as long as it likes.
 - **Anything else**: reported as a hint.
 
 A Combine pipeline is the exception to the name rule. `map` on an array runs and returns, but `map` on a publisher is kept by the subscription, so every closure in a chain that contains a publisher (`$query`, `.publisher`, `Just(...)`) or a subscriber (`.sink`, `.assign`) is reported:
@@ -135,7 +137,7 @@ $query
     .store(in: &cancellables)
 ```
 
-The two lists are in [`KnownEscaping.swift`](Sources/RetainKitCore/KnownEscaping.swift).
+The lists are in [`KnownEscaping.swift`](Sources/RetainKitCore/KnownEscaping.swift).
 
 ### What is never reported
 

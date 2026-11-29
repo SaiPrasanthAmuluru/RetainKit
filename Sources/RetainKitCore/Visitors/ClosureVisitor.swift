@@ -53,6 +53,9 @@ final class ClosureVisitor: SyntaxVisitor, SourceLocating {
         case collection
         /// Passed to an API listed in `KnownEscaping.escaping`.
         case escapingCall(String)
+        /// Passed to an API listed in `KnownEscaping.oneShot`, which runs the
+        /// closure once and releases it.
+        case oneShotCall(String)
         /// Passed to an operator in a Combine publisher chain, where the
         /// subscription keeps every closure in the pipeline.
         case reactiveOperator(String)
@@ -79,11 +82,12 @@ final class ClosureVisitor: SyntaxVisitor, SourceLocating {
         let kind = resolveKind(node, destination: destination)
         let loc = location(of: node)
 
-        // An unknown callee or a local variable may or may not escape:
-        // report it, but only as a hint.
+        // An unknown callee or a local variable may or may not escape, and a
+        // one-shot API releases the closure after running it: report these,
+        // but only as a hint.
         var severity: IssueSeverity?
         switch destination {
-        case .unknown, .local: severity = .hint
+        case .unknown, .local, .oneShotCall: severity = .hint
         default: break
         }
 
@@ -222,7 +226,7 @@ final class ClosureVisitor: SyntaxVisitor, SourceLocating {
             return .storedClosure
         case .collection:
             return .closureInCollection
-        case .escapingCall, .reactiveOperator, .unknown, .local, .nonEscaping:
+        case .escapingCall, .oneShotCall, .reactiveOperator, .unknown, .local, .nonEscaping:
             // `[self]` is a deliberate strong capture; no capture list is LC-W002.
             return hasExplicitSelfCapture(node) ? .escapingClosure : .implicitSelf
         }
@@ -288,7 +292,9 @@ final class ClosureVisitor: SyntaxVisitor, SourceLocating {
         if name == "append" || name == "insert" { return .collection }
 
         let behavior = KnownEscaping.behavior(ofCallee: name)
-        if behavior == .escaping { return .escapingCall(name) }
+        if behavior == .escaping {
+            return KnownEscaping.oneShot.contains(name) ? .oneShotCall(name) : .escapingCall(name)
+        }
 
         // `map`, `filter` and friends run synchronously on a Sequence but are
         // stored by the subscription on a publisher, as is any other operator.
@@ -375,6 +381,9 @@ final class ClosureVisitor: SyntaxVisitor, SourceLocating {
         case .escapingCall(let name):
             escapeLabel = "Escaping API"
             escapeDetail = "`\(name)` is listed in KnownEscaping"
+        case .oneShotCall(let name):
+            escapeLabel = "One-shot API"
+            escapeDetail = "`\(name)` runs the closure once and releases it; reported as a hint"
         case .reactiveOperator(let name):
             escapeLabel = "Publisher chain"
             escapeDetail = "`\(name)` is an operator in a Combine chain; the subscription keeps its closure"
