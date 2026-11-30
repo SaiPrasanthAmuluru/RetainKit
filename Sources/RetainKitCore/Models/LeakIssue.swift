@@ -138,7 +138,13 @@ public struct LeakIssue: Sendable, Hashable {
     public let codeSnippet: String
     public let suggestion: String
     public let detectionTrail: [TrailStep]
+    /// True when `AutoFixer` can fix this issue: it carries the edits that
+    /// add `[weak self]` to the closure.
     public let isAutoFixable: Bool
+
+    /// The edits `AutoFixer` applies. Empty unless the closure visitor built
+    /// a fix; not part of the issue's identity.
+    var fixEdits: [SourceEdit] = []
 
     // MARK: Init
     public init(
