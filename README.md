@@ -42,7 +42,10 @@ The binary is at `.build/release/retainkit`. Copy it somewhere on your `PATH`, o
 
 ```bash
 retainkit scan <path> [--json] [--fail-on-error] [--exclude <pattern> ...] [--config <file>]
+retainkit fix <path> [--dry-run] [--exclude <pattern> ...] [--config <file>]
 ```
+
+`fix` is described in [Fixing closures](#fixing-closures). The options below are for `scan`.
 
 | Argument | Meaning |
 |---|---|
@@ -62,6 +65,40 @@ A file that cannot be read is reported on stderr and skipped; the rest of the di
 ```bash
 retainkit scan Sources --fail-on-error
 ```
+
+## Fixing closures
+
+`retainkit fix` rewrites the closures that a scan marks as auto-fixable, so they capture `self` weakly:
+
+```bash
+retainkit fix Sources --dry-run   # list what would change
+retainkit fix Sources             # change the files in place
+```
+
+```swift
+// Before
+DispatchQueue.main.async {
+    self.reload()
+}
+
+// After
+DispatchQueue.main.async { [weak self] in
+    guard let self else { return }
+    self.reload()
+}
+```
+
+The `guard` keeps the rest of the body as it was. If `self` has been released by the time the closure runs, the closure does nothing.
+
+A closure is fixed only when it is passed straight to a known escaping API (`async`, `Task`, `sink`, `dataTask`, …) and either has no capture list or captures a plain `[self]`. These are left for you:
+
+- stored closures (LC-W003, LC-W007), timers, observers, delegates and cycles
+- closures passed to unknown functions or to operators in a publisher chain
+- closures that return a value, and a `Task` whose value is used, where `return` in the guard would not compile
+- capture lists that rename `self`, such as `[owner = self]`
+- lines with `// retainkit:ignore`
+
+`fix` takes the same `--exclude`, `--config` and `--no-default-excludes` options as `scan`. If the fixed file would not parse, it is left unchanged. Review the diff before committing.
 
 ## Excluding files
 
@@ -177,7 +214,7 @@ DispatchQueue.main.async { self.refresh() } // retainkit:ignore
 }
 ```
 
-`detectionTrail` lists the steps that led to the finding. `isAutoFixable` marks issues that a capture list would fix; RetainKit does not apply fixes yet.
+`detectionTrail` lists the steps that led to the finding. `isAutoFixable` marks the issues that `retainkit fix` rewrites.
 
 ## Using the engine as a library
 
@@ -204,6 +241,12 @@ for issue in result.issues {
 
 // A directory, with reference cycles detected across files
 let results = try engine.analyzeDirectory("Sources")
+
+// Fixes, returned as new source; nothing is written to disk
+let fix = AutoFixer().fix(filePath: path, source: source)
+if fix.hasChanges {
+    try fix.fixedSource.write(toFile: path, atomically: true, encoding: .utf8)
+}
 ```
 
 ## Limitations

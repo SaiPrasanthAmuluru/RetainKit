@@ -8,6 +8,6 @@ struct RetainKit: ParsableCommand {
         commandName: "retainkit",
         abstract: "Static memory leak detection for Swift.",
         version: "0.1.0",
-        subcommands: [Scan.self]
+        subcommands: [Scan.self, Fix.self]
     )
 }

@@ -91,7 +91,8 @@ final class ClosureVisitor: SyntaxVisitor, SourceLocating {
         default: break
         }
 
-        issues.append(LeakIssue(
+        let fix = weakSelfFix(for: node, kind: kind, destination: destination)
+        var issue = LeakIssue(
             kind: kind,
             severity: severity,
             filePath: filePath,
@@ -100,8 +101,10 @@ final class ClosureVisitor: SyntaxVisitor, SourceLocating {
             message: kind.displayName,
             codeSnippet: codeLine(at: loc.line),
             detectionTrail: buildTrail(node: node, destination: destination),
-            isAutoFixable: kind == .escapingClosure || kind == .implicitSelf
-        ))
+            isAutoFixable: !fix.isEmpty
+        )
+        issue.fixEdits = fix
+        issues.append(issue)
     }
 
     // MARK: - Self Detection
@@ -360,6 +363,124 @@ final class ClosureVisitor: SyntaxVisitor, SourceLocating {
         return call.calledExpression.as(DeclReferenceExprSyntax.self)?.baseName.text
     }
 
+    // MARK: - Fix
+
+    /// Edits that make the closure capture `self` weakly and rebind it at the
+    /// top of the body, leaving the rest of the body as it was:
+    ///
+    ///     queue.async { self.update() }
+    ///     queue.async { [weak self] in guard let self else { return }; self.update() }
+    ///
+    /// Returns no edits when the rewrite could change what the code does or
+    /// stop it compiling:
+    /// - the closure is not passed straight to a known escaping API, so
+    ///   stored closures, publisher operators and unknown callees are left alone
+    /// - the closure returns a value, which `return` in the guard cannot supply
+    /// - a `Task` whose value is used, since the guard changes its result type
+    /// - the capture list binds `self` under another name (`[owner = self]`)
+    private func weakSelfFix(
+        for node: ClosureExprSyntax,
+        kind: IssueKind,
+        destination: Destination
+    ) -> [SourceEdit] {
+        guard kind == .escapingClosure || kind == .implicitSelf else { return [] }
+
+        let callee: String
+        switch destination {
+        case .escapingCall(let name), .oneShotCall(let name): callee = name
+        default: return []
+        }
+
+        guard let firstStatement = node.statements.first else { return [] }
+        if returnsValue(node) { return [] }
+        if (callee == "Task" || callee == "detached") && !isResultDiscarded(node) { return [] }
+
+        var edits: [SourceEdit] = []
+
+        if let signature = node.signature {
+            if let capture = signature.capture {
+                // `[self]` or `[self, x]`: make the `self` item weak.
+                guard let item = capture.items.first(where: isPlainSelfCapture),
+                      let token = item.tokens(viewMode: .sourceAccurate).first(where: { $0.text == "self" })
+                else { return [] }
+                edits.append(.replace(token, with: "weak self"))
+            } else {
+                // `{ value in` / `{ @MainActor in`: the capture list goes
+                // after any attributes and before the parameters.
+                let anchor = signature.parameterClause.map(Syntax.init)
+                    ?? signature.effectSpecifiers.map(Syntax.init)
+                    ?? signature.returnClause.map(Syntax.init)
+                    ?? Syntax(signature.inKeyword)
+                edits.append(.insert("[weak self] ", at: anchor.positionAfterSkippingLeadingTrivia))
+            }
+        } else {
+            edits.append(.insert(" [weak self] in", at: node.leftBrace.endPositionBeforeTrailingTrivia))
+        }
+
+        // The guard goes before the first statement, on its own line when
+        // the body is laid out over several lines.
+        let guardStatement = "guard let self else { return }"
+        let start = firstStatement.positionAfterSkippingLeadingTrivia
+        if let indent = lineIndentation(before: firstStatement) {
+            edits.append(.insert(guardStatement + "\n" + indent, at: start))
+        } else {
+            edits.append(.insert(guardStatement + "; ", at: start))
+        }
+        return edits
+    }
+
+    /// `self` with no specifier and no name, as in `[self]` or `[self, x]`.
+    private func isPlainSelfCapture(_ item: ClosureCaptureSyntax) -> Bool {
+        guard item.specifier == nil else { return false }
+        let tokens = item.tokens(viewMode: .sourceAccurate)
+            .filter { $0.id != item.trailingComma?.id }
+            .map(\.text)
+        return tokens == ["self"]
+    }
+
+    /// True when the closure declares a non-Void result or returns a value
+    /// from its own body (nested closures and functions are not counted).
+    private func returnsValue(_ node: ClosureExprSyntax) -> Bool {
+        if let returnType = node.signature?.returnClause?.type.trimmedDescription,
+           returnType != "Void", returnType != "()" {
+            return true
+        }
+        let finder = ValueReturnFinder()
+        finder.walk(node.statements)
+        return finder.found
+    }
+
+    /// True when the call the closure is passed to is a statement on its own,
+    /// so nothing reads its result.
+    private func isResultDiscarded(_ node: ClosureExprSyntax) -> Bool {
+        var ancestor = node.parent
+        while let current = ancestor, !current.is(FunctionCallExprSyntax.self) {
+            ancestor = current.parent
+        }
+        return ancestor?.parent?.is(CodeBlockItemSyntax.self) == true
+    }
+
+    /// The indentation of the line `statement` starts on, or nil when it
+    /// shares a line with the opening `{` or `in`.
+    private func lineIndentation(before statement: CodeBlockItemSyntax) -> String? {
+        var indent: String?
+        var afterComment = false
+        for piece in statement.leadingTrivia {
+            switch piece {
+            case .newlines, .carriageReturns, .carriageReturnLineFeeds:
+                indent = ""
+                afterComment = false
+            case .spaces(let count) where !afterComment:
+                indent? += String(repeating: " ", count: count)
+            case .tabs(let count) where !afterComment:
+                indent? += String(repeating: "\t", count: count)
+            default:
+                afterComment = true
+            }
+        }
+        return indent
+    }
+
     // MARK: - Helpers
 
     private func buildTrail(node: ClosureExprSyntax, destination: Destination) -> [TrailStep] {
@@ -431,6 +552,27 @@ private final class ValueTypeNameCollector: SyntaxVisitor {
         names.insert(node.name.text)
         return .visitChildren
     }
+}
+
+// MARK: - Value Return Finder
+
+/// Finds `return <value>` in a closure body, skipping nested closures and
+/// functions, whose returns belong to them.
+private final class ValueReturnFinder: SyntaxVisitor {
+    private(set) var found = false
+
+    init() {
+        super.init(viewMode: .sourceAccurate)
+    }
+
+    override func visit(_ node: ReturnStmtSyntax) -> SyntaxVisitorContinueKind {
+        if node.expression != nil { found = true }
+        return .skipChildren
+    }
+
+    override func visit(_ node: ClosureExprSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+    override func visit(_ node: FunctionDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+    override func visit(_ node: AccessorBlockSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
 }
 
 // MARK: - Self Rebinding Finder

@@ -210,7 +210,7 @@ public final class DetectionEngine {
 
     // MARK: - Private
 
-    private func swiftFiles(under root: URL, excluding matcher: ExcludeMatcher) throws -> [URL] {
+    func swiftFiles(under root: URL, excluding matcher: ExcludeMatcher) throws -> [URL] {
         // Relative URLs give the path below the scan root directly. Comparing
         // absolute paths instead breaks when the root goes through a symlink
         // (/var → /private/var), because the enumerator resolves it.
