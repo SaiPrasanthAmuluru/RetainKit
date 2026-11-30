@@ -96,6 +96,7 @@ A closure is fixed only when it is passed straight to a known escaping API (`asy
 - closures passed to unknown functions or to operators in a publisher chain
 - closures that return a value, and a `Task` whose value is used, where `return` in the guard would not compile
 - capture lists that rename `self`, such as `[owner = self]`
+- closures with no `in` that use `$0`, where adding `[weak self] in` would make `$0` invalid
 - lines with `// retainkit:ignore`
 
 `fix` takes the same `--exclude`, `--config` and `--no-default-excludes` options as `scan`. If the fixed file would not parse, it is left unchanged. Review the diff before committing.

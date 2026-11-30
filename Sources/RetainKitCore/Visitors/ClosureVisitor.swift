@@ -378,6 +378,8 @@ final class ClosureVisitor: SyntaxVisitor, SourceLocating {
     /// - the closure returns a value, which `return` in the guard cannot supply
     /// - a `Task` whose value is used, since the guard changes its result type
     /// - the capture list binds `self` under another name (`[owner = self]`)
+    /// - the closure has no `in` and uses `$0`: adding `[weak self] in`
+    ///   makes its parameter list explicit, and Swift then rejects `$0`
     private func weakSelfFix(
         for node: ClosureExprSyntax,
         kind: IssueKind,
@@ -414,6 +416,7 @@ final class ClosureVisitor: SyntaxVisitor, SourceLocating {
                 edits.append(.insert("[weak self] ", at: anchor.positionAfterSkippingLeadingTrivia))
             }
         } else {
+            if usesShorthandArguments(node) { return [] }
             edits.append(.insert(" [weak self] in", at: node.leftBrace.endPositionBeforeTrailingTrivia))
         }
 
@@ -446,6 +449,13 @@ final class ClosureVisitor: SyntaxVisitor, SourceLocating {
             return true
         }
         let finder = ValueReturnFinder()
+        finder.walk(node.statements)
+        return finder.found
+    }
+
+    /// True when the body uses `$0`, `$1`, … (nested closures have their own).
+    private func usesShorthandArguments(_ node: ClosureExprSyntax) -> Bool {
+        let finder = ShorthandArgumentFinder()
         finder.walk(node.statements)
         return finder.found
     }
@@ -573,6 +583,28 @@ private final class ValueReturnFinder: SyntaxVisitor {
     override func visit(_ node: ClosureExprSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
     override func visit(_ node: FunctionDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
     override func visit(_ node: AccessorBlockSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+}
+
+// MARK: - Shorthand Argument Finder
+
+/// Finds `$0`, `$1`, … in a closure body, skipping nested closures, whose
+/// shorthand arguments are their own.
+private final class ShorthandArgumentFinder: SyntaxVisitor {
+    private(set) var found = false
+
+    init() {
+        super.init(viewMode: .sourceAccurate)
+    }
+
+    override func visit(_ node: DeclReferenceExprSyntax) -> SyntaxVisitorContinueKind {
+        let name = node.baseName.text
+        if name.hasPrefix("$"), name.count > 1, name.dropFirst().allSatisfy(\.isNumber) {
+            found = true
+        }
+        return .skipChildren
+    }
+
+    override func visit(_ node: ClosureExprSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
 }
 
 // MARK: - Self Rebinding Finder

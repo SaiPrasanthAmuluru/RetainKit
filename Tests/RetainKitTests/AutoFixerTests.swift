@@ -142,6 +142,23 @@ final class AutoFixerTests: XCTestCase {
         XCTAssertTrue(result.fixedIssues.isEmpty)
     }
 
+    func testFix_leavesClosuresThatUseShorthandArguments() {
+        let body = """
+        NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { self.handle($0) }
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) {
+            self.tick($0)
+        }
+        """
+        let result = fix(body)
+        XCTAssertFalse(result.hasChanges)
+
+        // `$0` in a nested closure belongs to that closure, so the outer one is fixed.
+        XCTAssertEqual(
+            fixed("DispatchQueue.main.async { self.items.forEach { print($0) } }"),
+            "DispatchQueue.main.async { [weak self] in guard let self else { return }; self.items.forEach { print($0) } }"
+        )
+    }
+
     func testFix_unfixableIssuesAreNotMarkedAutoFixable() {
         let source = """
         class Foo {
