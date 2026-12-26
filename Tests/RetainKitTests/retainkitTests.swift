@@ -1675,4 +1675,462 @@ final class RetainKitTests: XCTestCase {
         XCTAssertFalse(KnownEscaping.isReactiveChain(memberNames: ["items", "filter", "joined"]))
         XCTAssertFalse(KnownEscaping.isReactiveChain(memberNames: []))
     }
+
+    // MARK: - Timer and observer matching
+
+    func testTimerVisitor_invalidateOnAnotherPropertyIsNotCleanup() {
+        let source = """
+        class Foo {
+            var timer: Timer?
+            var displayLink: CADisplayLink?
+            func start() {
+                timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+            }
+            deinit { displayLink?.invalidate() }
+        }
+        """
+        let issues = timerIssues(source)
+        XCTAssertEqual(issues.map(\.line), [5])
+        XCTAssertEqual(issues.first?.detectionTrail[4].detail, "No invalidate() call on `timer` in the class")
+    }
+
+    func testTimerVisitor_eachTimerNeedsItsOwnInvalidate() {
+        let source = """
+        class Foo {
+            var poll: Timer?
+            var refresh: Timer?
+            func start() {
+                self.poll = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+                refresh = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in }
+            }
+            func stop() { self.poll?.invalidate() }
+        }
+        """
+        XCTAssertEqual(timerIssues(source).map(\.line), [6])
+    }
+
+    func testTimerVisitor_followsLocalTimerAssignedToProperty() {
+        let source = """
+        class Foo {
+            var timer: Timer?
+            func start() {
+                let t = Timer(timeInterval: 1, repeats: true) { _ in }
+                RunLoop.main.add(t, forMode: .common)
+                timer = t
+            }
+            func stop() { timer?.invalidate() }
+        }
+        """
+        XCTAssertTrue(timerIssues(source).isEmpty)
+    }
+
+    func testTimerVisitor_timerStoppedFromItsOwnBlock() {
+        let source = """
+        class Foo {
+            var timer: Timer?
+            var count = 0
+            func start() {
+                Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { timer in
+                    self.count += 1
+                    if self.count == 3 { timer.invalidate() }
+                }
+            }
+        }
+        """
+        XCTAssertTrue(timerIssues(source).isEmpty)
+    }
+
+    func testTimerVisitor_discardedTimerIsNotStoppedByPropertyInvalidate() {
+        let source = """
+        class Foo {
+            var other: Timer?
+            func start() {
+                _ = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+            }
+            deinit { other?.invalidate() }
+        }
+        """
+        XCTAssertEqual(timerIssues(source).map(\.line), [4])
+    }
+
+    func testTimerVisitor_unnamedReceiverCountsForEveryTimer() {
+        let source = """
+        class Foo {
+            var timers: [Timer] = []
+            var poll: Timer?
+            func start() {
+                poll = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+            }
+            func stop(_ timer: Timer) { timer.invalidate() }
+            func stopAll() { timers.forEach { $0.invalidate() } }
+        }
+        """
+        XCTAssertTrue(timerIssues(source).isEmpty)
+    }
+
+    func testTimerVisitor_recognisesNotificationCenterInAVariable() {
+        let source = """
+        class Foo {
+            private let center: NotificationCenter
+            private let notifications = NotificationCenter.default
+            init(center: NotificationCenter = .default) { self.center = center }
+            func setup(local: NotificationCenter?) {
+                center.addObserver(self, selector: #selector(handle), name: nil, object: nil)
+                self.notifications.addObserver(self, selector: #selector(handle), name: nil, object: nil)
+                local?.addObserver(self, selector: #selector(handle), name: nil, object: nil)
+            }
+            @objc func handle() {}
+        }
+        """
+        XCTAssertEqual(timerIssues(source).map(\.line), [6, 7, 8])
+    }
+
+    func testTimerVisitor_removalThroughNotificationCenterVariableCounts() {
+        let source = """
+        class Foo {
+            let center = NotificationCenter.default
+            func setup() {
+                center.addObserver(self, selector: #selector(handle), name: nil, object: nil)
+            }
+            @objc func handle() {}
+            deinit { center.removeObserver(self) }
+        }
+        """
+        XCTAssertTrue(timerIssues(source).isEmpty)
+    }
+
+    func testTimerVisitor_otherVariablesAreNotNotificationCenters() {
+        let source = """
+        class Foo {
+            let player = AVPlayer()
+            func setup() {
+                player.addObserver(self, forKeyPath: "status", options: [], context: nil)
+            }
+        }
+        """
+        XCTAssertTrue(timerIssues(source).isEmpty)
+    }
+
+    // MARK: - Timer and observer name resolution
+
+    func testTimerVisitor_optionalSelfInvalidateStopsOnlyThatTimer() {
+        let source = """
+        class Foo {
+            var heartbeat: Timer?
+            var debounce: Timer?
+            func start() {
+                heartbeat = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+                debounce = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+            }
+            func later() {
+                DispatchQueue.main.async { [weak self] in self?.debounce?.invalidate() }
+            }
+        }
+        """
+        XCTAssertEqual(timerIssues(source).map(\.line), [5])
+    }
+
+    func testTimerVisitor_followsLocalTimerAssignedThroughOptionalSelf() {
+        let source = """
+        class Foo {
+            var poll: Timer?
+            func start() {
+                DispatchQueue.main.async { [weak self] in
+                    let t = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+                    self?.poll = t
+                }
+            }
+            func stop() { poll?.invalidate() }
+        }
+        """
+        XCTAssertTrue(timerIssues(source).isEmpty)
+    }
+
+    func testTimerVisitor_removalThroughOptionalSelfCounts() {
+        let source = """
+        class Foo {
+            let center: NotificationCenter = .default
+            var token: NSObjectProtocol?
+            func start() {
+                token = center.addObserver(forName: .x, object: nil, queue: nil) { _ in }
+            }
+            func stop() {
+                DispatchQueue.main.async { [weak self] in self?.center.removeObserver(self?.token as Any) }
+            }
+        }
+        """
+        XCTAssertTrue(timerIssues(source).isEmpty)
+    }
+
+    func testTimerVisitor_implicitlyReturnedTimersAreNotDiscarded() {
+        let source = """
+        class Foo {
+            lazy var ticker: Timer = { Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in } }()
+            var timer: Timer?
+            var fresh: Timer { Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in } }
+            func make() -> Timer { Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in } }
+            func start(fast: Bool) {
+                timer = make()
+                timer = if fast { Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in } } else { nil }
+            }
+            func pick(_ n: Int) -> Timer? {
+                switch n {
+                case 0: Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+                default: nil
+                }
+            }
+            deinit { ticker.invalidate() }
+        }
+        """
+        XCTAssertTrue(timerIssues(source).isEmpty)
+    }
+
+    func testTimerVisitor_loneTimerStatementIsStillDiscarded() {
+        let source = """
+        class Foo {
+            var other: Timer?
+            func start() { Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in } }
+            func startVoid() -> Void { Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in } }
+            func startIf(_ on: Bool) {
+                if on { Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in } }
+            }
+            deinit { other?.invalidate() }
+        }
+        """
+        XCTAssertEqual(timerIssues(source).map(\.line), [3, 4, 6])
+    }
+
+    func testTimerVisitor_localTimerReturnedOrPassedOnIsNotReported() {
+        let source = """
+        class Foo {
+            var timer: Timer?
+            func make() -> Timer {
+                let t = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+                return t
+            }
+            func store(_ x: Timer) { timer = x }
+            func start() {
+                let t = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+                store(t)
+            }
+            func stop() { timer?.invalidate() }
+        }
+        """
+        XCTAssertTrue(timerIssues(source).isEmpty)
+    }
+
+    func testTimerVisitor_localTimerOnlyAddedToRunLoopIsReported() {
+        let source = """
+        class Foo {
+            var other: Timer?
+            func start() {
+                let t = Timer(timeInterval: 1, repeats: true) { _ in }
+                RunLoop.main.add(t, forMode: .common)
+            }
+            func stop() { other?.invalidate() }
+        }
+        """
+        XCTAssertEqual(timerIssues(source).map(\.line), [4])
+    }
+
+    func testTimerVisitor_parameterNamedLikeAPropertyCountsForEveryTimer() {
+        let source = """
+        class Foo {
+            var timer: Timer?
+            var retry: Timer?
+            func start() {
+                retry = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+                Timer.scheduledTimer(timeInterval: 1, target: self, selector: #selector(tick(_:)), userInfo: nil, repeats: true)
+            }
+            @objc func tick(_ timer: Timer) { timer.invalidate() }
+        }
+        """
+        XCTAssertTrue(timerIssues(source).isEmpty)
+    }
+
+    func testTimerVisitor_sameNamedLocalsInDifferentMethodsStaySeparate() {
+        let source = """
+        class Foo {
+            var a: Timer?
+            var b: Timer?
+            func f() {
+                let t = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+                a = t
+            }
+            func g() {
+                let t = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+                b = t
+            }
+            func stop() { a?.invalidate() }
+        }
+        """
+        XCTAssertEqual(timerIssues(source).map(\.line), [9])
+    }
+
+    func testTimerVisitor_blockThatStopsAnotherTimerDoesNotStopItsOwn() {
+        let source = """
+        class Foo {
+            var heartbeat: Timer?
+            var debounce: Timer?
+            func start() {
+                heartbeat = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in self.debounce?.invalidate() }
+            }
+        }
+        """
+        XCTAssertEqual(timerIssues(source).map(\.line), [5])
+    }
+
+    func testTimerVisitor_timerParameterOfABlockStopsOnlyThatTimer() {
+        let source = """
+        class Foo {
+            var timer: Timer?
+            func start() {
+                timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+                Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { timer in timer.invalidate() }
+                Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { $0.invalidate() }
+            }
+        }
+        """
+        XCTAssertEqual(timerIssues(source).map(\.line), [4])
+    }
+
+    func testTimerVisitor_followsOptionalBindingToTheProperty() {
+        let source = """
+        class Foo {
+            var poll: Timer?
+            var refresh: Timer?
+            var retry: Timer?
+            func start() {
+                poll = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+                refresh = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+                retry = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+            }
+            func stop() {
+                if let t = poll, t.isValid { t.invalidate() }
+                guard let refresh else { return }
+                refresh.invalidate()
+            }
+        }
+        """
+        XCTAssertEqual(timerIssues(source).map(\.line), [8])
+    }
+
+    func testTimerVisitor_removalThroughOptionalBindingCounts() {
+        let source = """
+        class Foo {
+            var center: NotificationCenter?
+            func setup() {
+                center?.addObserver(self, selector: #selector(handle), name: nil, object: nil)
+            }
+            @objc func handle() {}
+            deinit { if let c = center { c.removeObserver(self) } }
+        }
+        """
+        XCTAssertTrue(timerIssues(source).isEmpty)
+    }
+
+    func testTimerVisitor_timerAssignedToInoutParameterIsNotReported() {
+        let source = """
+        class Foo {
+            var timer: Timer?
+            func start() { fill(&timer) }
+            func fill(_ slot: inout Timer?) {
+                slot = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+            }
+            func stop() { timer?.invalidate() }
+        }
+        """
+        XCTAssertTrue(timerIssues(source).isEmpty)
+    }
+
+    func testTimerVisitor_removalThroughUntraceableReceiverCounts() {
+        let source = """
+        class Foo {
+            let center: NotificationCenter = .default
+            var token: NSObjectProtocol?
+            func start() {
+                token = center.addObserver(forName: .x, object: nil, queue: nil) { _ in }
+            }
+            func stop() {
+                run { [weak self] in
+                    guard let strongSelf = self else { return }
+                    strongSelf.center.removeObserver(strongSelf.token!)
+                }
+            }
+        }
+        class Bar {
+            let center: NotificationCenter = .default
+            func start() {
+                let token = center.addObserver(forName: .x, object: nil, queue: nil) { _ in }
+                run { [c = center] in c.removeObserver(token) }
+            }
+        }
+        """
+        XCTAssertTrue(timerIssues(source).isEmpty)
+    }
+
+    func testTimerVisitor_removalOnAnotherPropertyOrKeyPathIsNotCleanup() {
+        let source = """
+        class Foo {
+            let center: NotificationCenter = .default
+            let store = Store()
+            func start() {
+                center.addObserver(self, selector: #selector(handle), name: nil, object: nil)
+            }
+            func stop() {
+                store.removeObserver(self)
+                store.player.removeObserver(self, forKeyPath: "rate")
+            }
+            @objc func handle() {}
+        }
+        """
+        XCTAssertEqual(timerIssues(source).map(\.line), [5])
+    }
+
+    func testTimerVisitor_propertyTimerPassedOnIsNotReported() {
+        let source = """
+        class Foo {
+            var a: Timer?
+            var b: Timer?
+            var c: Timer?
+            func start() {
+                a = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+                registry.track(a!)
+                b = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+                registry.track(self.b)
+            }
+            func stop() { c?.invalidate() }
+        }
+        """
+        XCTAssertTrue(timerIssues(source).isEmpty)
+    }
+
+    func testTimerVisitor_comparingATimerDoesNotPassItOn() {
+        let source = """
+        class Foo {
+            var a: Timer?
+            var b: Timer?
+            func start() {
+                guard a == nil, self.a != nil || b == nil else { return }
+                a = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in }
+            }
+            func stop() { b?.invalidate() }
+        }
+        """
+        XCTAssertEqual(timerIssues(source).map(\.line), [6])
+    }
+
+    func testTimerVisitor_recognisesNotificationCenterClosureParameter() {
+        let source = """
+        class Foo {
+            func start() {
+                run { (c: NotificationCenter) in
+                    c.addObserver(self, selector: #selector(handle), name: nil, object: nil)
+                }
+            }
+            @objc func handle() {}
+        }
+        """
+        XCTAssertEqual(timerIssues(source).map(\.line), [4])
+    }
 }

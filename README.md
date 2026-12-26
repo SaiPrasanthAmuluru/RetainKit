@@ -141,7 +141,7 @@ Patterns from the file and from `--exclude` are combined. `--config <file>` read
 | LC-W001 | A closure captures `[self]` strongly and is passed to an escaping API | error |
 | LC-W002 | A closure uses `self` with no capture list and is passed to an escaping API | warning |
 | LC-W003 | A closure that uses `self` is assigned to a property | error |
-| LC-W004 | A `Timer` is created in a class that never calls `invalidate()` | error |
+| LC-W004 | A `Timer` is created and the class never calls `invalidate()` on it | error |
 | LC-W005 | A `NotificationCenter` observer is added and never removed | warning |
 | LC-W006 | `x.delegate = self` where `delegate` is not known to be `weak` | warning |
 | LC-W007 | A closure that uses `self` is passed to `append` or `insert` | warning |
@@ -258,7 +258,8 @@ RetainKit reads syntax and resolves no types, so some results are approximate:
 - **Cycles are between types, not instances.** Two classes that reference each other are reported even if no two instances ever do.
 - **Extensions of types from other files** are treated as possible classes.
 - **A type name declared in several files** is ambiguous in cycle detection and adds no edge.
-- **Timers and observers** are checked per class. `invalidate()` on any receiver counts as cleanup, and a `NotificationCenter` stored in a variable is not recognised.
+- **Timers and observers** are checked per class. A timer needs `invalidate()` on the property or variable that holds it, or on the timer passed to its own block. A timer that is returned or passed on counts as cleaned up if the class calls `invalidate()` on anything; if the class never calls it, the timer is reported even though a caller may stop it. An `invalidate()` on something RetainKit cannot trace to a property or timer of the class, such as a method's parameter or an unrelated local variable, counts for every timer in the class, so it can hide a leak.
+- **Notification centers** are recognised when spelled out or held in a property, variable or parameter declared as one; one returned from a function is not. A removal on a receiver RetainKit cannot trace, such as `strongSelf.center`, counts as cleanup. Removal must be a direct call: `tokens.forEach(center.removeObserver)` is not seen as cleanup.
 - **Syntax newer than the parser** may not parse. The pinned parser is swift-syntax 604 (Swift 6.4); a project that depends on `RetainKitCore` may resolve any release from 600 to 604.
 
 Treat errors as worth a look and hints as prompts, not proof.
